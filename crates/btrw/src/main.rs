@@ -6,7 +6,7 @@ mod ui;
 use app::{App, Mode};
 use clap::Parser;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -55,6 +55,10 @@ struct Cli {
     /// Print resolved configuration as TOML and exit
     #[arg(long)]
     print_config: bool,
+
+    /// Internal sandboxed read-only Btrfs snapshot space worker (invoked by btrw itself)
+    #[arg(long, hide = true)]
+    internal_space_scan: Option<PathBuf>,
 }
 
 static TERMINATE_REQUESTED: std::sync::atomic::AtomicBool =
@@ -77,6 +81,9 @@ fn install_termination_signals() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Some(mount_path) = cli.internal_space_scan {
+        std::process::exit(btrw_core::btrfs_space::run_sandboxed_space_worker(&mount_path));
+    }
     if cli.left.is_some() != cli.right.is_some() {
         return Err("--left and --right must be used together".into());
     }
@@ -133,6 +140,7 @@ fn run_tui(app: &mut App) -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let result = event_loop(&mut terminal, app, &mut mouse_active);
+    app.cancel_all_jobs();
 
     if mouse_active {
         let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
@@ -169,7 +177,11 @@ fn event_loop(
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     app.notice = None;
-                    if matches!(app.mode, Mode::Browse) && key.code == KeyCode::F(4) {
+                    if matches!(app.mode, Mode::Browse)
+                        && ((key.code == KeyCode::F(2)
+                            && key.modifiers.contains(KeyModifiers::SHIFT))
+                            || key.code == KeyCode::F(14))
+                    {
                         launch_external_diff(terminal, app, *mouse_active)?;
                     } else {
                         handle_key(app, key, terminal.size()?.height as usize);

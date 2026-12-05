@@ -35,6 +35,27 @@ pub fn handle_key(app: &mut App, key: KeyEvent, term_height: usize) {
             }
             _ => {}
         },
+        Mode::SpaceReport(state) => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::F(4) => {
+                app.cancel_space_job();
+                app.mode = Mode::Browse;
+            }
+            KeyCode::Char('[') | KeyCode::Left => {
+                state.selected_snap_idx = state.selected_snap_idx.saturating_sub(1);
+            }
+            KeyCode::Char(']') | KeyCode::Right => {
+                let total = state.snap_list_len();
+                if state.selected_snap_idx + 1 < total {
+                    state.selected_snap_idx += 1;
+                }
+            }
+            KeyCode::Up => state.scroll = state.scroll.saturating_sub(1),
+            KeyCode::Down => state.scroll = state.scroll.saturating_add(1),
+            KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(page as usize),
+            KeyCode::PageDown => state.scroll = state.scroll.saturating_add(page as usize),
+            KeyCode::Char('r') => app.start_space_scan(),
+            _ => {}
+        },
         Mode::ExportPatch(state) => {
             let protected = App::collect_protected_snapshot_dirs(
                 app.cli_snapshots_dir.as_deref(),
@@ -411,6 +432,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, term_height: usize) {
                         | PickerEntry::Snapshot { timeline_idx, .. },
                     ) => {
                         let chosen = *timeline_idx;
+                        app.cancel_du_job();
                         match side {
                             PanelSide::Left => app.left_idx = chosen,
                             PanelSide::Right => app.right_idx = chosen,
@@ -507,6 +529,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, term_height: usize) {
                     }
                 }
                 KeyCode::F(3) => app.start_timetravel_for_selected(),
+                KeyCode::F(4) | KeyCode::Char('S') => app.start_space_scan(),
                 KeyCode::F(5) => app.open_restore_live(),
                 KeyCode::F(6) => app.open_restore_save_as(),
                 KeyCode::F(7) | KeyCode::Char('/') => app.mode = Mode::FilterInput,

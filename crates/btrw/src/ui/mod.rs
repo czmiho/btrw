@@ -7,7 +7,7 @@ use crate::app::{App, Mode, source_day_key, source_marker, source_short_time};
 use diff_view::{draw_diff_menu, draw_diff_view, draw_timetravel_view};
 use modals::{
     draw_config_modal, draw_export_patch_modal, draw_help_modal, draw_info_modal,
-    draw_restore_confirm_modal, draw_saveas_modal,
+    draw_restore_confirm_modal, draw_saveas_modal, draw_space_report_modal,
 };
 use panels::draw_pane;
 use pickers::{draw_source_picker, draw_subvolume_picker};
@@ -150,6 +150,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         }
         Mode::InfoModal { scroll } => {
             draw_info_modal(frame, app, scroll);
+        }
+        Mode::SpaceReport(state) => {
+            draw_space_report_modal(frame, app, &state);
         }
         Mode::Help => draw_help_modal(frame, app, &pal),
     }

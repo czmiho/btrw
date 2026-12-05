@@ -1,5 +1,6 @@
 pub mod btrfs_du;
 pub mod btrfs_send;
+pub mod btrfs_space;
 pub mod compare;
 pub mod config;
 pub mod discovery;

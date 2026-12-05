@@ -6,12 +6,11 @@ mod state;
 mod tests;
 
 pub use state::{
-    DirLoadJob, DirStatsJob, DuJob, DuMsg, ExportFocus, ExportPatchJob, ExportPatchState,
-    ExportScope, FlatJob, FlatMsg, LayoutRects, Mode, PickerEntry, SaveAsFocus, SaveAsState,
-    TimeTravelJob, TimeTravelState,
+    DirLoadJob, DirStatsJob, DuCacheEntry, DuJob, DuMsg, ExportFocus, ExportPatchJob,
+    ExportPatchState, ExportScope, FlatJob, FlatMsg, LayoutRects, Mode, PickerEntry, SaveAsFocus,
+    SaveAsState, SpaceReportState, SpaceScanJob, SpaceScanMsg, TimeTravelJob, TimeTravelState,
 };
 
-use btrw_core::btrfs_du::SnapshotUsage;
 use btrw_core::compare::{DirCompareResult, DirStats, DiffLine, DiffLineKind, PaneRow, sort_pane_rows};
 use btrw_core::config::{
     Config, DiffFormat, LiveDiffStrategy, PermissionsColumn, SortOrder, Theme,
@@ -60,7 +59,7 @@ pub struct App {
     pub notice: Option<String>,
     pub uid_names: HashMap<u32, String>,
     pub gid_names: HashMap<u32, String>,
-    pub du_cache: HashMap<PathBuf, Result<SnapshotUsage, String>>,
+    pub du_cache: HashMap<PathBuf, DuCacheEntry>,
     pub du_job: Option<DuJob>,
     pub dir_stats: HashMap<PathBuf, DirStats>,
     pub dir_stats_job: Option<DirStatsJob>,
@@ -74,6 +73,7 @@ pub struct App {
     pub flat_mode: Option<(PathBuf, bool)>,
     pub flat_job: Option<FlatJob>,
     pub tt_job: Option<TimeTravelJob>,
+    pub space_job: Option<SpaceScanJob>,
     pub mode: Mode,
     pub should_quit: bool,
 }
@@ -151,6 +151,7 @@ impl App {
                 flat_mode: None,
                 flat_job: None,
                 tt_job: None,
+                space_job: None,
                 mode: Mode::Browse,
                 should_quit: false,
             };
@@ -200,6 +201,7 @@ impl App {
             flat_mode: None,
             flat_job: None,
             tt_job: None,
+            space_job: None,
             mode: Mode::Browse,
             should_quit: false,
         };

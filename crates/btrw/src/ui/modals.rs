@@ -1,6 +1,6 @@
 use super::{Palette, centered_rect, truncate};
 use crate::app::{
-    App, ExportFocus, ExportPatchState, ExportScope, SaveAsFocus, SaveAsState,
+    App, ExportFocus, ExportPatchState, ExportScope, SaveAsFocus, SaveAsState, SpaceReportState,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -547,6 +547,373 @@ pub(super) fn draw_help_modal(frame: &mut Frame<'_>, app: &App, _pal: &Palette) 
                 .title(format!(" {} ", app.catalog.t("help-title")))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow)),
+        );
+    frame.render_widget(paragraph, popup);
+}
+
+pub(super) fn draw_space_report_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    state: &SpaceReportState,
+) {
+    let popup = centered_rect(82, 90, frame.area());
+    frame.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {} ", app.catalog.t("space-target-label")),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            state.target_path.display().to_string(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    if state.running {
+        lines.push(Line::from(""));
+        if let Some((attempt, max, ref reason)) = state.retry_attempt {
+            let reason_txt = if reason.is_empty() {
+                app.catalog.t("space-retry-default-reason")
+            } else {
+                reason.clone()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {}",
+                    app.catalog.t_args(
+                        "space-retrying",
+                        &[
+                            ("attempt", (attempt as i64).into()),
+                            ("max", (max as i64).into()),
+                            ("reason", reason_txt.into()),
+                        ],
+                    )
+                ),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else if state.progress_total > 0 {
+            let kind = if state.current_is_snap {
+                app.catalog.t("space-kind-snap")
+            } else {
+                app.catalog.t("space-kind-live")
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {}",
+                    app.catalog.t_args(
+                        "space-scanning-tree",
+                        &[
+                            ("done", (state.progress_done as i64).into()),
+                            ("total", (state.progress_total as i64).into()),
+                            ("id", (state.current_tree as i64).into()),
+                            ("kind", kind.into()),
+                        ],
+                    )
+                ),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", app.catalog.t("space-scanning-init")),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {}", app.catalog.t("space-sandbox-note")),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if let Some(Ok(rep)) = &state.result {
+        let meta_summary = app.catalog.t_args(
+            "space-summary-meta",
+            &[
+                ("gen", (rep.generation as i64).into()),
+                ("snaps", (rep.snapshot_count as i64).into()),
+                ("live", (rep.live_subvol_count as i64).into()),
+                ("devs", (rep.device_count as i64).into()),
+            ],
+        );
+        lines.push(Line::from(Span::styled(
+            format!(" {meta_summary}"),
+            Style::default().fg(Color::Cyan),
+        )));
+        lines.push(Line::from(""));
+
+        let section = |key: &str| -> Line<'static> {
+            Line::from(Span::styled(
+                format!(" ── {} ──", app.catalog.t(key)),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        };
+        let row = |label_key: &str, bytes: u64, color: Color, bold: bool| -> Line<'static> {
+            let lbl = app.catalog.t(label_key);
+            let mut st = Style::default().fg(color);
+            if bold {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            Line::from(vec![
+                Span::styled(format!("   {:<44}", truncate(&lbl, 44)), st),
+                Span::styled(format!("{:>11}", human_size(bytes)), st),
+                Span::styled(
+                    format!("  ({bytes} B)"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        };
+
+        // 0. Selected snapshot breakdown ([ / ] or ← / →), matched strictly by (FSID, tree_id)
+        let selected_snap_entry: Option<(usize, usize, String, Option<&btrw_core::btrfs_space::PerSnapshotSpace>)> =
+            if !state.timeline_snaps.is_empty() {
+                let total = state.timeline_snaps.len();
+                let idx = state.selected_snap_idx.min(total - 1);
+                let (snap_fsid, tid, ref label) = state.timeline_snaps[idx];
+                let matched = if snap_fsid == rep.fsid {
+                    rep.find_snapshot(tid)
+                } else {
+                    None
+                };
+                Some((idx + 1, total, label.clone(), matched))
+            } else if !rep.snapshots.is_empty() {
+                let total = rep.snapshots.len();
+                let idx = state.selected_snap_idx.min(total - 1);
+                let ps = &rep.snapshots[idx];
+                Some((idx + 1, total, format!("tree {}", ps.tree_id), Some(ps)))
+            } else {
+                None
+            };
+
+        if let Some((pos, total, label, maybe_ps)) = selected_snap_entry {
+            let hdr = app.catalog.t_args(
+                "space-sec-selected",
+                &[
+                    ("pos", (pos as i64).into()),
+                    ("total", (total as i64).into()),
+                    ("label", truncate(&label, 38).into()),
+                ],
+            );
+            lines.push(Line::from(Span::styled(
+                format!(" ── {hdr} ──"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if let Some(ps) = maybe_ps {
+                let excl_logical = ps
+                    .exclusive_data_bytes
+                    .saturating_add(ps.exclusive_metadata_bytes);
+                lines.push(row(
+                    "space-snap-total",
+                    ps.total_data_bytes,
+                    Color::White,
+                    true,
+                ));
+                lines.push(row(
+                    "space-snap-shared-live",
+                    ps.shared_with_live_bytes,
+                    Color::Cyan,
+                    false,
+                ));
+                lines.push(row(
+                    "space-snap-shared-snaps",
+                    ps.shared_snaps_only_bytes,
+                    Color::Gray,
+                    false,
+                ));
+                let excl_lbl = app.catalog.t("space-snap-excl-logical");
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("   {:<44}", truncate(&excl_lbl, 44)),
+                        Style::default()
+                            .fg(Color::LightYellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:>11}", human_size(excl_logical)),
+                        Style::default()
+                            .fg(Color::LightYellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  (data {}, meta {})",
+                            human_size(ps.exclusive_data_bytes),
+                            human_size(ps.exclusive_metadata_bytes)
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+                lines.push(row(
+                    "space-snap-excl-physical",
+                    ps.exclusive_physical_bytes,
+                    Color::Green,
+                    true,
+                ));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("   {}", app.catalog.t("space-snap-not-found")),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+
+        // 1. Total
+        lines.push(section("space-sec-total"));
+        lines.push(row(
+            "space-row-total-data",
+            rep.total_allocated_data_bytes,
+            Color::White,
+            true,
+        ));
+        lines.push(row(
+            "space-row-live-data",
+            rep.live_data_bytes,
+            Color::Gray,
+            false,
+        ));
+        lines.push(row(
+            "space-row-snap-data",
+            rep.snapshot_data_bytes,
+            Color::Gray,
+            false,
+        ));
+        lines.push(Line::from(""));
+
+        // 2. Shared
+        lines.push(section("space-sec-shared"));
+        lines.push(row(
+            "space-row-shared-data",
+            rep.shared_data_bytes,
+            Color::Cyan,
+            false,
+        ));
+        lines.push(Line::from(""));
+
+        // 3. Private to snapshots
+        lines.push(section("space-sec-private"));
+        lines.push(row(
+            "space-row-snap-only-data",
+            rep.snapshot_only_data_bytes,
+            Color::Yellow,
+            true,
+        ));
+        lines.push(row(
+            "space-row-snap-only-meta",
+            rep.snapshot_only_metadata_bytes,
+            Color::Yellow,
+            false,
+        ));
+        lines.push(row(
+            "space-row-overhead-logical",
+            rep.snapshot_overhead_logical_bytes,
+            Color::LightYellow,
+            true,
+        ));
+        lines.push(row(
+            "space-row-overhead-physical",
+            rep.snapshot_overhead_physical_bytes,
+            Color::Green,
+            true,
+        ));
+        lines.push(Line::from(""));
+
+        // 4. Directly reported by Btrfs kernel
+        let kernel_hdr_key = if rep.attempts > 1 {
+            "space-sec-kernel-discovery"
+        } else {
+            "space-sec-kernel"
+        };
+        lines.push(section(kernel_hdr_key));
+        lines.push(row(
+            "space-row-kernel-devs",
+            rep.kernel_total_device_bytes,
+            Color::Gray,
+            false,
+        ));
+        if rep.kernel_space_valid {
+            lines.push(row(
+                "space-row-kernel-data-total",
+                rep.kernel_data_total_bytes,
+                Color::Gray,
+                false,
+            ));
+            lines.push(row(
+                "space-row-kernel-data-used",
+                rep.kernel_data_used_bytes,
+                Color::White,
+                false,
+            ));
+            lines.push(row(
+                "space-row-kernel-data-phys",
+                rep.kernel_data_physical_used_bytes,
+                Color::Gray,
+                false,
+            ));
+            lines.push(row(
+                "space-row-kernel-meta-used",
+                rep.kernel_metadata_used_bytes,
+                Color::Gray,
+                false,
+            ));
+            lines.push(row(
+                "space-row-kernel-meta-phys",
+                rep.kernel_metadata_physical_bytes,
+                Color::Gray,
+                false,
+            ));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("   {}", app.catalog.t("space-kernel-unavailable")),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {}", app.catalog.t("space-disclaimer")),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if let Some(Err(err)) = &state.result {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {}",
+                app.catalog
+                    .t_args("space-err", &[("detail", err.as_str().into())])
+            ),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let hint = if state.running {
+        app.catalog.t("space-hint-running")
+    } else {
+        app.catalog.t("space-hint-done")
+    };
+    let visible_h = popup.height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(visible_h);
+    let scroll_y = state.scroll.min(max_scroll) as u16;
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0))
+        .style(Style::default().bg(Color::Black).fg(Color::White))
+        .block(
+            Block::default()
+                .title(format!(" {} ", app.catalog.t("space-title")))
+                .title_bottom(format!(" {hint} "))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
         );
     frame.render_widget(paragraph, popup);
 }

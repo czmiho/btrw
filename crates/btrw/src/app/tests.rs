@@ -682,3 +682,357 @@ use std::sync::mpsc;
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn du_batch_retries_err_and_partial_and_preserves_stale_on_remeasure_error() {
+        let base = std::env::temp_dir().join(format!("btrw-du-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut app = App::new(
+            Config::default(),
+            base.join("config.toml"),
+            None,
+            None,
+            Catalog::new(Locale::En),
+            Some(base.clone()),
+            Some(base.clone()),
+        );
+
+        let p_ok = PathBuf::from("/snaps/clean");
+        let p_partial = PathBuf::from("/snaps/partial");
+        let p_err = PathBuf::from("/snaps/err");
+        let p_new = PathBuf::from("/snaps/new");
+
+        app.apply_du_result(
+            p_ok.clone(),
+            Ok(btrw_core::btrfs_du::SnapshotUsage {
+                total_bytes: 1000,
+                exclusive_bytes: 200,
+                partial: false,
+                warning: None,
+            }),
+        );
+        app.apply_du_result(
+            p_partial.clone(),
+            Ok(btrw_core::btrfs_du::SnapshotUsage {
+                total_bytes: 500,
+                exclusive_bytes: 100,
+                partial: true,
+                warning: Some("Permission denied".to_string()),
+            }),
+        );
+        app.apply_du_result(p_err.clone(), Err("io error".to_string()));
+
+        // Batch (`s`, force = false) skips clean Ok, retries partial, err, and unmeasured.
+        let targets = app.select_du_targets(
+            vec![p_ok.clone(), p_partial.clone(), p_err.clone(), p_new.clone()],
+            false,
+        );
+        assert_eq!(targets, vec![p_partial.clone(), p_err.clone(), p_new.clone()]);
+
+        // Re-measure failure keeps previous usage and records the new error.
+        app.apply_du_result(p_ok.clone(), Err("temporary failure".to_string()));
+        let entry = app.du_cache.get(&p_ok).expect("cached entry");
+        assert_eq!(entry.usage.as_ref().map(|u| u.total_bytes), Some(1000));
+        assert_eq!(entry.error.as_deref(), Some("temporary failure"));
+        assert!(entry.is_incomplete_or_stale());
+        assert!(entry.needs_retry());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn du_cancel_preserves_delivered_results_and_ignores_duplicate_batch() {
+        let base = std::env::temp_dir().join(format!("btrw-du-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut app = App::new(
+            Config::default(),
+            base.join("config.toml"),
+            None,
+            None,
+            Catalog::new(Locale::En),
+            Some(base.clone()),
+            Some(base.clone()),
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let p1 = PathBuf::from("/snaps/done_before_cancel");
+        tx.send(DuMsg::Result(
+            p1.clone(),
+            Ok(btrw_core::btrfs_du::SnapshotUsage {
+                total_bytes: 4096,
+                exclusive_bytes: 1024,
+                partial: false,
+                warning: None,
+            }),
+        ))
+        .unwrap();
+
+        app.du_job = Some(DuJob {
+            cancel: Arc::clone(&cancel),
+            rx,
+            handle: None,
+            total: 2,
+            done: 0,
+            current: None,
+            is_batch: true,
+        });
+
+        // Repeated `s` while batch is active must be ignored without cancelling.
+        app.start_du_job(vec![PathBuf::from("/snaps/other")], false);
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.du_job.is_some());
+
+        // Cancelling drains queued DuMsg::Result into du_cache.
+        assert!(app.cancel_du_job());
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.du_job.is_none());
+        let cached = app.du_cache.get(&p1).expect("delivered result preserved");
+        assert_eq!(cached.usage.as_ref().map(|u| u.total_bytes), Some(4096));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn du_worker_disconnect_without_finished_sets_error_notice() {
+        let base = std::env::temp_dir().join(format!("btrw-du-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut app = App::new(
+            Config::default(),
+            base.join("config.toml"),
+            None,
+            None,
+            Catalog::new(Locale::En),
+            Some(base.clone()),
+            Some(base.clone()),
+        );
+
+        let (tx, rx) = mpsc::channel::<DuMsg>();
+        drop(tx);
+        app.du_job = Some(DuJob {
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            handle: None,
+            total: 1,
+            done: 0,
+            current: None,
+            is_batch: false,
+        });
+
+        app.poll_background_jobs();
+        assert!(app.du_job.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some(app.catalog.t("status-worker-error").as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn space_worker_handles_large_stdout_without_deadlock_and_cancels_cleanly() {
+        let base = std::env::temp_dir().join(format!("btrw-space-ipc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut app = App::new(
+            Config::default(),
+            base.join("config.toml"),
+            None,
+            None,
+            Catalog::new(Locale::En),
+            Some(base.clone()),
+            Some(base.clone()),
+        );
+
+        // 1. Emit >100 KiB stdout (4000 SNAP lines, guaranteed > 65 536 B Linux pipe buffer).
+        let snap_count = 4000usize;
+        let sample_line = "SNAP\t4000\t1234567890\t1234567890\t0\t0\t0\t0\n";
+        assert!(
+            sample_line.len() * snap_count > 65_536,
+            "fixture must exceed 64 KiB pipe buffer"
+        );
+        let script = r#"
+printf 'REPORT\t11111111111111111111111111111111\t42\t4000\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t1\n'
+i=1
+while [ "$i" -le 4000 ]; do
+  printf 'SNAP\t%d\t1234567890\t1234567890\t0\t0\t0\t0\n' "$i"
+  i=$((i + 1))
+done
+printf 'END\n'
+"#;
+        app.mode = Mode::SpaceReport(Box::new(SpaceReportState {
+            target_path: base.clone(),
+            expected_fsid: Some([0x11; 16]),
+            running: true,
+            progress_done: 0,
+            progress_total: 0,
+            current_tree: 0,
+            current_is_snap: false,
+            retry_attempt: Some((2, 4, "commit".to_string())),
+            result: None,
+            timeline_snaps: Vec::new(),
+            selected_snap_idx: 0,
+            scroll: 0,
+        }));
+        app.spawn_space_worker_cmd(
+            PathBuf::from("/bin/sh"),
+            vec!["-c".into(), script.into()],
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.space_job.is_some() && std::time::Instant::now() < deadline {
+            app.poll_background_jobs();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if app.space_job.is_some() {
+            app.cancel_space_job();
+            panic!("large stdout worker (>64 KiB) deadlocked");
+        }
+        if let Mode::SpaceReport(st) = &app.mode {
+            let rep = st
+                .result
+                .as_ref()
+                .expect("result present")
+                .as_ref()
+                .expect("report ok");
+            assert_eq!(rep.snapshots.len(), 4000);
+            assert_eq!(rep.snapshots.last().map(|s| s.tree_id), Some(4000));
+            assert!(rep.to_wire_lines().len() > 65_536);
+        } else {
+            panic!("expected SpaceReport mode");
+        }
+
+        // 2. Cancelling a long-running worker reaps child promptly.
+        app.spawn_space_worker_cmd(PathBuf::from("/bin/sleep"), vec!["30".into()]);
+        let t0 = std::time::Instant::now();
+        assert!(app.cancel_space_job());
+        assert!(t0.elapsed() < Duration::from_secs(2), "cancel_space_job must reap child promptly");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn space_modal_rejects_mismatched_fsid_and_clears_retry_on_progress() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let base = std::env::temp_dir().join(format!("btrw-space-fsid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut app = App::new(
+            Config::default(),
+            base.join("config.toml"),
+            Some("en".to_string()),
+            None,
+            Catalog::new(Locale::En),
+            Some(base.clone()),
+            Some(base.clone()),
+        );
+
+        let rep = btrw_core::btrfs_space::SnapshotSpaceReport {
+            fsid: [0xAA; 16],
+            generation: 10,
+            snapshot_count: 1,
+            live_subvol_count: 1,
+            device_count: 1,
+            live_data_bytes: 0,
+            snapshot_data_bytes: 0,
+            shared_data_bytes: 0,
+            snapshot_only_data_bytes: 0,
+            snapshot_only_metadata_bytes: 0,
+            snapshot_overhead_logical_bytes: 0,
+            snapshot_overhead_physical_bytes: 0,
+            total_allocated_data_bytes: 0,
+            kernel_space_valid: true,
+            kernel_data_total_bytes: 0,
+            kernel_data_used_bytes: 0,
+            kernel_data_physical_used_bytes: 0,
+            kernel_metadata_used_bytes: 0,
+            kernel_metadata_physical_bytes: 0,
+            kernel_total_device_bytes: 0,
+            attempts: 1,
+            snapshots: vec![btrw_core::btrfs_space::PerSnapshotSpace {
+                tree_id: 257,
+                total_data_bytes: 999_999_999,
+                shared_with_live_bytes: 999_999_999,
+                shared_snaps_only_bytes: 0,
+                exclusive_data_bytes: 0,
+                exclusive_metadata_bytes: 0,
+                exclusive_physical_bytes: 0,
+            }],
+        };
+
+        // Timeline snapshot has same tree_id (257) but DIFFERENT FSID (0xBB != 0xAA).
+        app.mode = Mode::SpaceReport(Box::new(SpaceReportState {
+            target_path: base.clone(),
+            expected_fsid: Some([0xAA; 16]),
+            running: false,
+            progress_done: 1,
+            progress_total: 1,
+            current_tree: 257,
+            current_is_snap: true,
+            retry_attempt: None,
+            result: Some(Ok(rep.clone())),
+            timeline_snaps: vec![([0xBB; 16], 257, "other-fs/@snap".to_string())],
+            selected_snap_idx: 0,
+            scroll: 0,
+        }));
+        let backend = TestBackend::new(110, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..36)
+            .map(|y| (0..110).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !rendered.contains("999999999"),
+            "mismatched FSID must not display another filesystem's bytes:\n{rendered}"
+        );
+        assert!(rendered.contains("Not in RO snapshot group"));
+
+        // Progress message must clear active retry banner, and report with wrong FSID must be rejected.
+        let (tx, rx) = mpsc::channel();
+        tx.send(SpaceScanMsg::Retry {
+            attempt: 2,
+            max: 4,
+            reason: "commit".to_string(),
+        })
+        .unwrap();
+        tx.send(SpaceScanMsg::Progress {
+            done: 1,
+            total: 10,
+            tree_id: 257,
+            is_snap: true,
+        })
+        .unwrap();
+        tx.send(SpaceScanMsg::Done(Ok(rep))).unwrap();
+        app.space_job = Some(SpaceScanJob {
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+            handle: None,
+        });
+        if let Mode::SpaceReport(st) = &mut app.mode {
+            st.running = true;
+            st.expected_fsid = Some([0xCC; 16]); // Differs from rep.fsid (0xAA).
+        }
+        app.poll_background_jobs();
+        if let Mode::SpaceReport(st) = &app.mode {
+            assert!(st.retry_attempt.is_none());
+            assert_eq!(st.progress_done, 1);
+            let err = st
+                .result
+                .as_ref()
+                .expect("result present")
+                .as_ref()
+                .expect_err("wrong FSID must be rejected");
+            assert!(err.contains("FSID mismatch"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }

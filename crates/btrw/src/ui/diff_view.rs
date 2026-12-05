@@ -10,7 +10,7 @@ use btrw_core::config::TimeTravelHighlight;
 use btrw_core::timetravel::TimeTravelLineKind;
 
 pub(super) fn draw_diff_menu(frame: &mut Frame<'_>, app: &mut App, pal: &Palette, selected: usize) {
-    let popup = centered_rect(58, 34, frame.area());
+    let popup = centered_rect(58, 30, frame.area());
     app.layout.modal = popup;
     frame.render_widget(Clear, popup);
 

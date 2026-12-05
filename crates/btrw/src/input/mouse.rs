@@ -30,6 +30,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             Mode::DiffView { scroll_y, .. } => *scroll_y = scroll_y.saturating_sub(3),
             Mode::TimeTravel(state) => state.scroll_y = state.scroll_y.saturating_sub(3),
             Mode::InfoModal { scroll } => *scroll = scroll.saturating_sub(3),
+            Mode::SpaceReport(state) => state.scroll = state.scroll.saturating_sub(3),
             Mode::SubvolumePicker { selected, .. } | Mode::SourcePicker { selected, .. } => {
                 *selected = selected.saturating_sub(1);
             }
@@ -49,6 +50,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 state.scroll_y = (state.scroll_y + 3).min(state.rendered.len().saturating_sub(1));
             }
             Mode::InfoModal { scroll } => *scroll += 3,
+            Mode::SpaceReport(state) => state.scroll = state.scroll.saturating_add(3),
             Mode::SubvolumePicker { selected, .. } => {
                 if *selected + 1 < app.groups.len() {
                     *selected += 1;
@@ -161,6 +163,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                                     }
                                     PickerEntry::Live { timeline_idx, .. }
                                     | PickerEntry::Snapshot { timeline_idx, .. } => {
+                                        app.cancel_du_job();
                                         match side {
                                             PanelSide::Left => app.left_idx = *timeline_idx,
                                             PanelSide::Right => app.right_idx = *timeline_idx,

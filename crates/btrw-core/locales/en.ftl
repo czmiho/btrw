@@ -15,7 +15,7 @@ snapshot-count = { $count ->
 key-f1 = F1 Help
 key-f2 = F2 Diff
 key-f3 = F3 TimeTravel
-key-f4 = F4 ExtDiff
+key-f4 = F4 Space
 key-f5 = F5 Restore
 key-f6 = F6 SaveAs
 key-f7 = F7 Filter
@@ -76,6 +76,9 @@ picker-title-left = Select Left Source (Alt+F1 / 1) | Total / Exclusive
 picker-title-right = Select Right Source (Alt+F2 / 2) | Total / Exclusive
 picker-hint = ↑↓ select  ←→/Enter expand/confirm  Space/s du sizes  Esc cancel
 picker-du-running = Computing sizes { $done }/{ $total }… (Esc cancels)
+picker-du-partial = Incomplete (~): { $detail }
+picker-du-err = Size error: { $detail }
+picker-du-stale = Stale (~), refresh failed: { $detail }
 picker-unknown-date = Undated snapshots
 
 diff-title = Diff: { $path }
@@ -104,12 +107,12 @@ export-ok = Exported { $exported } file(s) to { $path } (skipped: { $skipped })
 export-err = Patch export failed: { $detail }
 
 extdiff-not-found = No external diff tool found (configure in F9 or set $DIFFPROG)
-extdiff-need-file = Select a regular file on both sides for external diff (F4)
+extdiff-need-file = Select a regular file on both sides for external diff (Shift+F2)
 extdiff-too-large = File exceeds external diff staging limit ({ $limit })
 extdiff-failed = External diff failed: { $detail }
 
 cfg-diff-format = Default diff view
-cfg-ext-diff = External diff command (F4)
+cfg-ext-diff = External diff command (Shift+F2)
 
 flat-scanning = Scanning changes… { $scanned } entries ({ $path }) — Esc cancels
 flat-mode-badge = [FLAT: { $scope }]
@@ -172,6 +175,7 @@ help-body =
     Enter            Enter directory or view file diff
     Space            Async recursive dir summary (changed count + sizes, 4 Hz)
     F2 or f          Flat change list (current dir / whole snapshot / tree)
+    Shift+F2         External GUI diff for selected file pair
     Backspace        Go to parent directory
     1 / Alt+F1       Choose Left panel source (snapshot / LIVE)
     2 / Alt+F2       Choose Right panel source (snapshot / LIVE)
@@ -179,7 +183,8 @@ help-body =
     Ctrl+←/→ or [ ]  Move active panel along Timeline
     Shift+[ / ]      Jump active panel by day on Timeline
     Ctrl+U           Swap Left and Right sources
-    F3               View diff for selected file
+    F3               Time-Travel file history viewer
+    F4 or S          Analyze total snapshot space overhead (Btrfs FS)
     F7 or /          Filter entries by name (Esc clears)
     h                Toggle hide unchanged files
     n / s / c / t    Sort by name / size / delta / mtime (repeat reverses)
@@ -197,3 +202,46 @@ err-config-parse = Invalid configuration syntax: { $detail }
 status-loading-dir = Loading directory… (Esc cancel)
 status-exporting-patch = Exporting patch… (Esc cancel)
 status-worker-error = Background task terminated unexpectedly.
+
+space-title = Btrfs Snapshot Space Overhead (Read-Only)
+space-target-label = Filesystem:
+space-no-target = No active Btrfs filesystem to analyze.
+space-scanning-init = Opening block devices read-only and entering seccomp sandbox…
+space-scanning-tree = Scanning Btrfs tree { $done }/{ $total } (id { $id }, { $kind })…
+space-kind-snap = RO snapshot
+space-kind-live = live/other
+space-retrying = Retrying scan ({ $attempt }/{ $max }): { $reason }
+space-retry-default-reason = Btrfs transaction committed mid-scan
+space-sandbox-note = Isolated worker: O_RDONLY|O_DIRECT, dropped root (nobody), fail-closed seccomp.
+space-summary-meta = Transaction { $gen }  ·  { $snaps } RO snapshots  ·  { $live } live/other subvols  ·  { $devs } dev(s)
+space-sec-selected = Selected snapshot ({ $pos }/{ $total }): { $label }
+space-snap-total = Total data in snapshot (compressed)
+space-snap-shared-live = Shared with live/other subvolumes
+space-snap-shared-snaps = Shared with other snapshots only
+space-snap-excl-logical = Exclusive (reclaimable if deleted, 1 copy)
+space-snap-excl-physical = Exclusive (physical RAID copies)
+space-snap-not-found = Not in RO snapshot group (absent in transaction, writable, received, or different FS).
+space-sec-total = Total (all subvolumes)
+space-sec-shared = Shared (snapshots ∩ live)
+space-sec-private = Private to snapshots (reclaimable overhead)
+space-sec-kernel = Reported directly by Btrfs kernel (SPACE_INFO)
+space-sec-kernel-discovery = Reported by Btrfs kernel (SPACE_INFO, sampled at discovery)
+space-kernel-unavailable = Kernel SPACE_INFO unavailable (profiles changed during discovery).
+space-row-total-data = All allocated data (compressed, union)
+space-row-live-data = Live/other subvolumes data (compressed)
+space-row-snap-data = Snapshot subvolumes data (total union)
+space-row-shared-data = Shared by snapshots & live subvolumes
+space-row-snap-only-data = Snapshot-only data (compressed)
+space-row-snap-only-meta = Snapshot-only FS-tree metadata
+space-row-overhead-logical = Snapshot overhead (1 logical copy)
+space-row-overhead-physical = Snapshot overhead (physical RAID copies)
+space-row-kernel-devs = Device capacity recorded by Btrfs (all devices)
+space-row-kernel-data-total = Kernel data chunks allocated (1 copy)
+space-row-kernel-data-used = Kernel data used (1 copy)
+space-row-kernel-data-phys = Kernel data used (physical RAID)
+space-row-kernel-meta-used = Kernel metadata + system (1 copy)
+space-row-kernel-meta-phys = Kernel metadata + system (physical RAID)
+space-disclaimer = Excludes global checksum/extent/root trees and pending uncommitted writes.
+space-err = Snapshot space scan failed: { $detail }
+space-hint-running = Esc cancel
+space-hint-done = [ / ] or ←/→ snapshot  ↑↓ scroll  r Recalculate  Esc / Enter close

@@ -1,9 +1,10 @@
 use super::{Palette, centered_rect, truncate};
 use crate::app::{App, PickerEntry};
 use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use btrw_core::compare::human_size;
 use btrw_core::model::PanelSide;
 use std::collections::BTreeSet;
@@ -154,12 +155,19 @@ pub(super) fn draw_source_picker(
                     format!("{:>10} {:>10}", "…", "…")
                 } else {
                     match app.du_cache.get(path) {
-                        Some(Ok(u)) => format!(
-                            "{:>10} {:>10}",
-                            human_size(u.total_bytes),
-                            human_size(u.exclusive_bytes)
-                        ),
-                        Some(Err(_)) => format!("{:>10} {:>10}", "?", "?"),
+                        Some(entry) => match &entry.usage {
+                            Some(u) if entry.is_incomplete_or_stale() => format!(
+                                "{:>10} {:>10}",
+                                format!("~{}", human_size(u.total_bytes)),
+                                format!("~{}", human_size(u.exclusive_bytes)),
+                            ),
+                            Some(u) => format!(
+                                "{:>10} {:>10}",
+                                human_size(u.total_bytes),
+                                human_size(u.exclusive_bytes)
+                            ),
+                            None => format!("{:>10} {:>10}", "?", "?"),
+                        },
                         None => format!("{:>10} {:>10}", "—", "—"),
                     }
                 };
@@ -169,9 +177,32 @@ pub(super) fn draw_source_picker(
         .collect();
 
     let mut state = ListState::default();
-    if !items.is_empty() {
-        state.select(Some(selected.min(items.len() - 1)));
-    }
+    let clamped_selected = if items.is_empty() {
+        None
+    } else {
+        let idx = selected.min(items.len() - 1);
+        state.select(Some(idx));
+        Some(idx)
+    };
+
+    let selected_detail: Option<(String, Color)> = clamped_selected.and_then(|idx| {
+        let PickerEntry::Snapshot { timeline_idx, .. } = entries.get(idx)? else {
+            return None;
+        };
+        let path = app.timeline[*timeline_idx].path();
+        let entry = app.du_cache.get(path)?;
+        let detail = entry.detail()?;
+        let (key, color) = match (&entry.usage, &entry.error) {
+            (Some(_), Some(_)) => ("picker-du-stale", Color::Yellow),
+            (None, Some(_)) => ("picker-du-err", Color::LightRed),
+            (Some(_), None) => ("picker-du-partial", Color::Yellow),
+            (None, None) => return None,
+        };
+        let msg = app
+            .catalog
+            .t_args(key, &[("detail", detail.to_string().into())]);
+        Some((msg, color))
+    });
 
     let bottom_hint = if let Some(job) = &app.du_job {
         app.catalog.t_args(
@@ -185,6 +216,35 @@ pub(super) fn draw_source_picker(
         app.catalog.t("picker-hint")
     };
 
+    let block = Block::default()
+        .title(format!(" {} ", app.catalog.t(title_key)))
+        .title_bottom(format!(" {bottom_hint} "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let list_area = if let Some((detail_msg, color)) = selected_detail
+        && inner.height >= 3
+    {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        let max_chars = chunks[1].width.saturating_sub(2) as usize;
+        let line = Line::from(Span::styled(
+            format!(" {}", truncate(&detail_msg, max_chars)),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(Color::Black)),
+            chunks[1],
+        );
+        chunks[0]
+    } else {
+        inner
+    };
+
     let list = List::new(items)
         .style(Style::default().bg(Color::Black).fg(Color::White))
         .highlight_style(
@@ -192,15 +252,8 @@ pub(super) fn draw_source_picker(
                 .bg(pal.selected_bg)
                 .fg(pal.selected_fg)
                 .add_modifier(Modifier::BOLD),
-        )
-        .block(
-            Block::default()
-                .title(format!(" {} ", app.catalog.t(title_key)))
-                .title_bottom(format!(" {bottom_hint} "))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow)),
         );
-    frame.render_stateful_widget(list, popup, &mut state);
+    frame.render_stateful_widget(list, list_area, &mut state);
     app.modal_scroll = state.offset();
 }
 

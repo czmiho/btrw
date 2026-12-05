@@ -20,7 +20,7 @@ Designed for systems with frequent scheduled snapshots (hourly or more often), w
 * **Fast, accurate diffing**
   * **RO snapshot ↔ RO snapshot:** parses binary `btrfs send --no-data` directly in Rust (no `btrfs receive` writes, resolves `rename` and temporary nodes, orders of magnitude faster than tree-walking).
   * **RO snapshot ↔ `LIVE`:** strict read-only traversal (`O_NOATIME`, `O_NOFOLLOW`, skips mountpoints & nested subvolumes) with **`FS_IOC_FIEMAP`** physical extent comparison — zero unreliable `mtime` heuristics. Optional opt-in temporary RO snapshot mode in `F9` for atomic `btrfs send` against `LIVE`.
-  * Built-in colored **Unified** and **Side-by-Side** (`v`) diff viewer, `.patch` export (`F2`), async recursive directory summaries (`Space`, live updates at ~4 Hz), and de-escalated external GUI diff (`F4` → `meld`, `kdiff3`, `code --diff`, `vimdiff`).
+  * Built-in colored **Unified** and **Side-by-Side** (`v`) diff viewer, `.patch` export (`F2`), async recursive directory summaries (`Space`, live updates at ~4 Hz), and de-escalated external GUI diff (`Shift+F2` → `meld`, `kdiff3`, `code --diff`, `vimdiff`).
 * **Time-Travel text file viewer (`F3`)**
   * Deduplicates a file's history across all snapshots in milliseconds using `stat` + `FIEMAP`, showing **only snapshots where the file actually changed**.
   * Step through versions with `←` / `→` with live change highlighting (`m`: vs previous / vs `LIVE` / clean), jump between changes (`n` / `p`), pin any 2 versions with `Space` to diff directly between them, export their `.patch` (`F2`), or restore any version (`F5` / `F6`).
@@ -32,6 +32,22 @@ Designed for systems with frequent scheduled snapshots (hourly or more often), w
 
 ---
 
+## Snapshot Space Overhead Analyzer (`F4` / `S`)
+
+Most Btrfs users keep `qgroups` disabled for performance — leaving no easy way to answer *"how much disk space are all my snapshots actually holding?"*. Summing the `Exclusive` column of `btrfs filesystem du` misses data shared between multiple snapshots that is no longer referenced by any live subvolume.
+
+Press **`F4`** (or **`S`**) to run `btrw`'s built-in **Btrfs Snapshot Space Overhead Analyzer** on demand:
+
+![Btrfs Snapshot Space Overhead Analyzer](docs/screenshot-space.jpg)
+
+* **Exact set-difference accounting without `qgroups`:** walks the committed Btrfs chunk tree, root tree, and all subvolume trees to compute `union(RO snapshots) − union(live/other subvolumes)` for compressed data extents and filesystem-tree metadata, plus physical usage across `SINGLE`, `DUP`, `RAID1`, `RAID1C3`, and `RAID1C4` profiles.
+* **Complete breakdown in one view:** shows **Selected snapshot** (step through snapshots directly with **`[` / `]`** or **`←` / `→`** to inspect each snapshot's total, shared-with-live, shared-with-other-snapshots, and exclusive reclaimable logical/physical RAID size), **Total (all subvolumes)**, **Shared (`snapshots ∩ live`)**, **Private to snapshots (reclaimable overhead — logical & physical RAID)**, and the values **reported directly by the Btrfs kernel (`BTRFS_IOC_SPACE_INFO`)** for immediate cross-checking.
+* **Audited read-only sandbox:** runs inside an isolated worker subprocess that opens the underlying block devices strictly `O_RDONLY | O_DIRECT | O_NOATIME | O_NOFOLLOW`, closes inherited descriptors, disables core dumps, drops `root` to `nobody:nogroup` (`65534:65534`) with all capabilities cleared, and installs a fail-closed **`seccomp` BPF filter** restricting block-device I/O strictly to `pread64` on the pinned fds (with `write` permitted only on the stdout/stderr pipes).
+* **Commit-safe with automatic retry:** verifies superblock and tree-block CRC32C checksums and generations before, during, and after the scan. If a live Btrfs transaction commits mid-scan, the worker retries automatically with short backoff (cancellable anytime with `Esc`).
+* **Supported setups & semantics:** requires `sudo`, CRC32C checksums, and non-mixed `SINGLE`/`DUP`/`RAID1`/`RAID1C3`/`RAID1C4` profiles with supported `incompat_flags` (refuses `MIXED_GROUPS`, `RAID56`, `ZONED`, `EXTENT_TREE_V2`, `RAID_STRIPE_TREE`, `REMAP_TREE`, non-CRC32C, and symlinked device paths under `O_NOFOLLOW` such as LUKS/LVM aliases rather than guessing). Read-only snapshots with a non-zero `parent_uuid` form the snapshot group (writable clones and received backups without `parent_uuid` are counted in live/other subvolumes); pending subvolume deletions trigger an automatic retry. Note: unlike the `1`/`2` picker's `btrfs filesystem du` (which sums per-path FIEMAP extent lengths as of the last measurement — refresh any row with `Space`), `F4` computes exact allocated extent set-differences across committed subvolume trees (excluding global checksum/extent/root trees).
+
+---
+
 ## Installation
 
 ### Pre-built `.deb` Package & Static Binary (Recommended)
@@ -40,7 +56,7 @@ Download the latest release from [GitHub Releases](https://github.com/czmiho/btr
 
 * **Universal `.deb` package (`btrw_<version>_amd64.deb`):** contains a **fully static `musl` binary** (`x86_64-unknown-linux-musl`) packaged with `xz` compression and **zero `glibc` or shared library dependencies** (`Recommends: btrfs-progs` only). Works out of the box across old and new `.deb` distributions alike — verified from **Debian 11 Bullseye** (`glibc 2.31`, kernel `5.10`) through **Ubuntu 24.04+**, Linux Mint, Pop!_OS, and even other Linux distros via direct extraction.
   ```bash
-  sudo apt install ./btrw_0.1_amd64.deb
+  sudo apt install ./btrw_0.2_amd64.deb
   ```
 * **Standalone static tarball (`btrw-<version>-x86_64-linux-musl.tar.gz`):** works on any `x86_64` Linux distribution (Arch, Fedora, openSUSE, Alpine, etc.) — simply extract `btrw` into `/usr/local/bin/`.
 
@@ -86,7 +102,7 @@ By default (`snapshots_dir = ""`), `btrw` reads `/proc/self/mountinfo` to discov
 
 **Running without `sudo` works when:**
 * Comparing any two readable directories (`--left <dir1> --right <dir2>`), including non-Btrfs filesystems.
-* Browsing and diffing Btrfs snapshots whose container directory (e.g. `~/.snapshots` or a user-readable `@snapshots`) and target files are readable by your user — including `FS_IOC_FIEMAP` extent comparison, `F3` Time-Travel, `F2` `.patch` export, `F4` external diff, and `F5`/`F6` restore to destinations you have write access to.
+* Browsing and diffing Btrfs snapshots whose container directory (e.g. `~/.snapshots` or a user-readable `@snapshots`) and target files are readable by your user — including `FS_IOC_FIEMAP` extent comparison, `F3` Time-Travel, `F2` `.patch` export, `Shift+F2` external diff, and `F5`/`F6` restore to destinations you have write access to.
 * Note: without root privileges, `btrw` automatically falls back to filesystem traversal instead of `btrfs send --no-data`, cannot inspect `BTRFS_IOC_TREE_SEARCH` (compressed-extent shortcut) or privileged Btrfs subvolume metadata if blocked by permissions, and cannot read root-only directories (such as Snapper's default `0750 root:root` `/.snapshots`).
 
 **Running with `sudo` is required for:**
@@ -96,7 +112,7 @@ By default (`snapshots_dir = ""`), `btrw` reads `/proc/self/mountinfo` to discov
 * **Restoring files (`F5`/`F6`)** to system paths or preserving original `uid:gid` ownership across users.
 
 **Safety when running under `sudo`:**
-* External GUI diff tools (`F4`) are automatically **de-escalated** back to `SUDO_UID:SUDO_GID` (with isolated temporary staging only when a snapshot file is unreadable to the invoking user).
+* External GUI diff tools (`Shift+F2`) are automatically **de-escalated** back to `SUDO_UID:SUDO_GID` (with isolated temporary staging only when a snapshot file is unreadable to the invoking user).
 * Saved settings (`F9` → `config.toml`) and exported `.patch` files (`F2`) are chowned to `SUDO_UID:SUDO_GID` rather than leaving root-owned files in your home directory.
 
 ---
@@ -119,8 +135,9 @@ By default (`snapshots_dir = ""`), `btrw` reads `/proc/self/mountinfo` to discov
 | `Ctrl+U` | Swap Left and Right sources |
 | `F1` | Keyboard shortcuts help |
 | `F2` / `f` | Diff menu (export `.patch`, flat change list for current dir / whole snapshot) |
+| `Shift+F2` | Open selected file pair in external GUI diff (de-escalated to `SUDO_UID`) |
 | `F3` | Open **Time-Travel** history viewer for selected file |
-| `F4` | Open selected file pair in external GUI diff (de-escalated to `SUDO_UID`) |
+| `F4` / `S` | Analyze total Btrfs snapshot space overhead (sandboxed read-only worker) |
 | `F5` | Restore selected snapshot file to its original `LIVE` path (confirmation required) |
 | `F6` | Save selected snapshot file to any directory/name (directory tree + cursor editor) |
 | `F7` or `/` | Filter entries by name (`Esc` clears) |

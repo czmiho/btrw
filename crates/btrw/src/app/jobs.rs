@@ -1,9 +1,10 @@
 use super::{
-    App, DirLoadJob, DirStatsJob, DuJob, DuMsg, FlatJob, FlatMsg, Mode, TimeTravelJob,
-    TimeTravelState,
+    App, DirLoadJob, DirStatsJob, DuCacheEntry, DuJob, DuMsg, FlatJob, FlatMsg, Mode,
+    SpaceReportState, SpaceScanJob, SpaceScanMsg, TimeTravelJob, TimeTravelState,
 };
-use btrw_core::btrfs_du::compute_snapshot_usage;
+use btrw_core::btrfs_du::{SnapshotUsage, compute_snapshot_usage};
 use btrw_core::btrfs_send::diff_snapshots_via_send;
+use btrw_core::btrfs_space::SnapshotSpaceReport;
 use btrw_core::compare::{
     DirCompareResult, DirStats, PatchExportSummary, compare_directory_cancellable,
     scan_directory_stats, scan_flat_changes, sort_pane_rows,
@@ -90,28 +91,57 @@ impl App {
     }
 
 
-    pub fn start_du_job(&mut self, paths: Vec<PathBuf>, force: bool) {
-        self.cancel_du_job();
-        let targets: Vec<PathBuf> = if force {
-            for p in &paths {
-                self.du_cache.remove(p);
+    pub(super) fn apply_du_result(&mut self, path: PathBuf, res: Result<SnapshotUsage, String>) {
+        match res {
+            Ok(usage) => {
+                self.du_cache.insert(
+                    path,
+                    DuCacheEntry {
+                        usage: Some(usage),
+                        error: None,
+                    },
+                );
             }
+            Err(err) => {
+                let prev_usage = self.du_cache.get(&path).and_then(|e| e.usage.clone());
+                self.du_cache.insert(
+                    path,
+                    DuCacheEntry {
+                        usage: prev_usage,
+                        error: Some(err),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn select_du_targets(&self, paths: Vec<PathBuf>, force: bool) -> Vec<PathBuf> {
+        if force {
             paths
         } else {
             paths
                 .into_iter()
-                .filter(|p| !self.du_cache.contains_key(p))
+                .filter(|p| self.du_cache.get(p).is_none_or(DuCacheEntry::needs_retry))
                 .collect()
-        };
+        }
+    }
+
+    pub fn start_du_job(&mut self, paths: Vec<PathBuf>, force: bool) {
+        // Ignore repeated batch (`s`) requests while a batch job is already active.
+        if !force && self.du_job.as_ref().is_some_and(|j| j.is_batch) {
+            return;
+        }
+        let targets = self.select_du_targets(paths, force);
         if targets.is_empty() {
             return;
         }
+        self.cancel_du_job();
         let total = targets.len();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             for path in targets {
                 if cancel_worker.load(Ordering::Relaxed) {
                     break;
@@ -129,15 +159,31 @@ impl App {
         self.du_job = Some(DuJob {
             cancel,
             rx,
+            handle: Some(handle),
             total,
             done: 0,
             current: None,
+            is_batch: !force,
         });
     }
 
     pub fn cancel_du_job(&mut self) -> bool {
-        if let Some(job) = self.du_job.take() {
+        if let Some(mut job) = self.du_job.take() {
+            // Preserve already-delivered results before stopping the worker.
+            while let Ok(msg) = job.rx.try_recv() {
+                if let DuMsg::Result(p, res) = msg {
+                    self.apply_du_result(p, res);
+                }
+            }
             job.cancel.store(true, Ordering::Relaxed);
+            if let Some(handle) = job.handle.take() {
+                let _ = handle.join();
+            }
+            while let Ok(msg) = job.rx.try_recv() {
+                if let DuMsg::Result(p, res) = msg {
+                    self.apply_du_result(p, res);
+                }
+            }
             true
         } else {
             false
@@ -373,6 +419,273 @@ impl App {
         }
     }
 
+    pub fn start_space_scan(&mut self) {
+        let active_panel_path = match self.active_side {
+            btrw_core::model::PanelSide::Left => self.left_source().or_else(|| self.right_source()),
+            btrw_core::model::PanelSide::Right => self.right_source().or_else(|| self.left_source()),
+        }
+        .map(|s| s.path().clone());
+        let target = self
+            .active_group_target()
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .cloned()
+            .or(active_panel_path);
+        let Some(target) = target else {
+            self.notice = Some(self.catalog.t("space-no-target"));
+            return;
+        };
+
+        self.cancel_space_job();
+
+        // Capture active subvolume's timeline snapshots with their verified (FSID, tree_id)
+        // so `[` / `]` in the Space Report modal only matches snapshots on the scanned Btrfs FS.
+        let active_tl_idx = match self.active_side {
+            btrw_core::model::PanelSide::Left => self.left_idx,
+            btrw_core::model::PanelSide::Right => self.right_idx,
+        };
+        let other_tl_idx = match self.active_side {
+            btrw_core::model::PanelSide::Left => self.right_idx,
+            btrw_core::model::PanelSide::Right => self.left_idx,
+        };
+        let mut timeline_snaps: Vec<([u8; 16], u64, String)> = Vec::new();
+        let mut active_snap_pos: Option<usize> = None;
+        let mut other_snap_pos: Option<usize> = None;
+        for (tl_idx, src) in self.timeline.iter().enumerate() {
+            if let Source::Snapshot(info) = src
+                && let Ok(fd) = btrw_core::fs_safe::open_dir_safe(&info.path)
+            {
+                let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                if let (Some(fsid), Some(meta)) = (
+                    btrw_core::fs_safe::btrfs_fsid(raw_fd),
+                    btrw_core::fs_safe::btrfs_subvol_meta(raw_fd),
+                ) {
+                    let pos = timeline_snaps.len();
+                    timeline_snaps.push((fsid, meta.treeid, info.label.clone()));
+                    if tl_idx == active_tl_idx {
+                        active_snap_pos = Some(pos);
+                    } else if tl_idx == other_tl_idx {
+                        other_snap_pos = Some(pos);
+                    }
+                }
+            }
+        }
+        let selected_snap_idx = active_snap_pos
+            .or(other_snap_pos)
+            .unwrap_or_else(|| timeline_snaps.len().saturating_sub(1));
+
+        let expected_fsid = btrw_core::fs_safe::open_dir_safe(&target)
+            .ok()
+            .and_then(|fd| btrw_core::fs_safe::btrfs_fsid(std::os::fd::AsRawFd::as_raw_fd(&fd)));
+
+        self.mode = Mode::SpaceReport(Box::new(SpaceReportState {
+            target_path: target.clone(),
+            expected_fsid,
+            running: true,
+            progress_done: 0,
+            progress_total: 0,
+            current_tree: 0,
+            current_is_snap: false,
+            retry_attempt: None,
+            result: None,
+            timeline_snaps,
+            selected_snap_idx,
+            scroll: 0,
+        }));
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                if let Mode::SpaceReport(st) = &mut self.mode {
+                    st.running = false;
+                    st.result = Some(Err(format!("cannot locate btrw binary: {e}")));
+                }
+                return;
+            }
+        };
+        self.spawn_space_worker_cmd(exe, vec!["--internal-space-scan".into(), target.into()]);
+    }
+
+    pub(super) fn spawn_space_worker_cmd(&mut self, exe: PathBuf, args: Vec<std::ffi::OsString>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read};
+            use std::process::{Command, Stdio};
+
+            let mut child = match Command::new(&exe)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(SpaceScanMsg::Done(Err(format!(
+                        "cannot start space scan worker: {e}"
+                    ))));
+                    return;
+                }
+            };
+
+            let Some(stdout_pipe) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = tx.send(SpaceScanMsg::Done(Err(
+                    "space scan stdout unavailable".to_string(),
+                )));
+                return;
+            };
+            let Some(stderr_pipe) = child.stderr.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = tx.send(SpaceScanMsg::Done(Err(
+                    "space scan stderr unavailable".to_string(),
+                )));
+                return;
+            };
+
+            // Drain stdout concurrently with stderr & wait loop to avoid pipe deadlocks on large reports.
+            let out_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                let mut r = stdout_pipe;
+                r.read_to_end(&mut buf)?;
+                Ok(buf)
+            });
+
+            let tx_err = tx.clone();
+            let err_handle = thread::spawn(move || -> Option<String> {
+                let mut last_err = None;
+                let reader = BufReader::new(stderr_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    match parts.first().copied() {
+                        Some("PROGRESS") if parts.len() >= 5 => {
+                            if let (Ok(done), Ok(total), Ok(tree_id)) = (
+                                parts[1].parse::<usize>(),
+                                parts[2].parse::<usize>(),
+                                parts[3].parse::<u64>(),
+                            ) {
+                                let is_snap = parts[4] == "snap";
+                                let _ = tx_err.send(SpaceScanMsg::Progress {
+                                    done,
+                                    total,
+                                    tree_id,
+                                    is_snap,
+                                });
+                            }
+                        }
+                        Some("RETRY") if parts.len() >= 3 => {
+                            if let (Ok(attempt), Ok(max)) =
+                                (parts[1].parse::<u32>(), parts[2].parse::<u32>())
+                            {
+                                let reason = if parts.len() >= 4 {
+                                    parts[3..].join("\t")
+                                } else {
+                                    String::new()
+                                };
+                                let _ = tx_err.send(SpaceScanMsg::Retry {
+                                    attempt,
+                                    max,
+                                    reason,
+                                });
+                            }
+                        }
+                        Some("ERROR") if parts.len() >= 2 => {
+                            last_err = Some(parts[1..].join("\t"));
+                        }
+                        _ if !line.trim().is_empty() => {
+                            last_err = Some(line);
+                        }
+                        _ => {}
+                    }
+                }
+                last_err
+            });
+
+            let exit_status = loop {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return;
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                        if !cancel_worker.load(Ordering::Relaxed) {
+                            let _ = tx.send(SpaceScanMsg::Done(Err(format!(
+                                "space scan wait failed: {e}"
+                            ))));
+                        }
+                        return;
+                    }
+                }
+            };
+
+            let stdout_res = out_handle
+                .join()
+                .map_err(|_| "space scan stdout reader panicked".to_string())
+                .and_then(|r| r.map_err(|e| format!("space scan stdout read failed: {e}")));
+            let last_err = err_handle.join().ok().flatten();
+
+            if cancel_worker.load(Ordering::Relaxed) {
+                return;
+            }
+
+            if exit_status.success() {
+                match stdout_res {
+                    Ok(bytes) => {
+                        let stdout_str = String::from_utf8_lossy(&bytes);
+                        match SnapshotSpaceReport::from_wire_output(&stdout_str) {
+                            Some(rep) => {
+                                let _ = tx.send(SpaceScanMsg::Done(Ok(rep)));
+                            }
+                            None => {
+                                let _ = tx.send(SpaceScanMsg::Done(Err(
+                                    "worker exited without valid space report".to_string(),
+                                )));
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        let _ = tx.send(SpaceScanMsg::Done(Err(msg)));
+                    }
+                }
+            } else {
+                let msg = last_err
+                    .unwrap_or_else(|| format!("snapshot space scan failed ({exit_status})"));
+                let _ = tx.send(SpaceScanMsg::Done(Err(msg)));
+            }
+        });
+
+        self.space_job = Some(SpaceScanJob {
+            cancel,
+            rx,
+            handle: Some(handle),
+        });
+    }
+
+    pub fn cancel_space_job(&mut self) -> bool {
+        if let Some(mut job) = self.space_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if let Some(handle) = job.handle.take() {
+                let _ = handle.join();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn cancel_all_jobs(&mut self) {
         self.cancel_du_job();
         self.cancel_dir_load_job();
@@ -380,6 +693,7 @@ impl App {
         self.cancel_export_job();
         self.cancel_flat_job();
         self.cancel_timetravel_job();
+        self.cancel_space_job();
     }
 
     pub fn poll_background_jobs(&mut self) {
@@ -462,25 +776,41 @@ impl App {
             }
         }
         let mut du_finished = false;
+        let mut du_disconnected = false;
+        let mut du_results = Vec::new();
         if let Some(job) = &mut self.du_job {
             loop {
                 match job.rx.try_recv() {
                     Ok(DuMsg::Started(p)) => job.current = Some(p),
                     Ok(DuMsg::Result(p, res)) => {
-                        self.du_cache.insert(p, res);
+                        du_results.push((p, res));
                         job.done += 1;
                         job.current = None;
                     }
-                    Ok(DuMsg::Finished) | Err(mpsc::TryRecvError::Disconnected) => {
+                    Ok(DuMsg::Finished) => {
                         du_finished = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        du_disconnected = true;
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
         }
-        if du_finished {
-            self.du_job = None;
+        for (p, res) in du_results {
+            self.apply_du_result(p, res);
+        }
+        if du_finished || du_disconnected {
+            if let Some(mut job) = self.du_job.take()
+                && let Some(handle) = job.handle.take()
+            {
+                let _ = handle.join();
+            }
+            if du_disconnected && !du_finished {
+                self.notice = Some(self.catalog.t("status-worker-error"));
+            }
         }
 
         let mut dir_done = false;
@@ -591,6 +921,77 @@ impl App {
         } else if tt_disconnected {
             self.tt_job = None;
             self.notice = Some(self.catalog.t("status-worker-error"));
+        }
+
+        let mut space_finished = false;
+        let mut space_msgs = Vec::new();
+        if let Some(job) = &self.space_job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => {
+                        if matches!(msg, SpaceScanMsg::Done(_)) {
+                            space_finished = true;
+                        }
+                        space_msgs.push(msg);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        space_finished = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if space_finished
+            && let Some(mut job) = self.space_job.take()
+            && let Some(handle) = job.handle.take()
+        {
+            let _ = handle.join();
+        }
+        if let Mode::SpaceReport(state) = &mut self.mode {
+            for msg in space_msgs {
+                match msg {
+                    SpaceScanMsg::Progress {
+                        done,
+                        total,
+                        tree_id,
+                        is_snap,
+                    } => {
+                        state.retry_attempt = None;
+                        state.progress_done = done;
+                        state.progress_total = total;
+                        state.current_tree = tree_id;
+                        state.current_is_snap = is_snap;
+                    }
+                    SpaceScanMsg::Retry {
+                        attempt,
+                        max,
+                        reason,
+                    } => {
+                        state.retry_attempt = Some((attempt, max, reason));
+                        state.progress_done = 0;
+                    }
+                    SpaceScanMsg::Done(res) => {
+                        state.running = false;
+                        state.retry_attempt = None;
+                        state.result = Some(match res {
+                            Ok(rep)
+                                if state
+                                    .expected_fsid
+                                    .is_some_and(|exp| exp != rep.fsid) =>
+                            {
+                                Err("target filesystem changed during scan (FSID mismatch)"
+                                    .to_string())
+                            }
+                            other => other,
+                        });
+                    }
+                }
+            }
+            if space_finished && state.running {
+                state.running = false;
+                state.result = Some(Err(self.catalog.t("status-worker-error")));
+            }
         }
     }
 }

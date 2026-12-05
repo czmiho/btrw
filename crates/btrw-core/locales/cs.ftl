@@ -16,7 +16,7 @@ snapshot-count = { $count ->
 key-f1 = F1 Nápověda
 key-f2 = F2 Diff
 key-f3 = F3 Historie
-key-f4 = F4 ExtDiff
+key-f4 = F4 Prostor
 key-f5 = F5 Obnovit
 key-f6 = F6 UložitJako
 key-f7 = F7 Filtr
@@ -77,6 +77,9 @@ picker-title-left = Vyber levý zdroj (Alt+F1 / 1) | Celkem / Exclusive
 picker-title-right = Vyber pravý zdroj (Alt+F2 / 2) | Celkem / Exclusive
 picker-hint = ↑↓ výběr  ←→/Enter rozbalit/potvrdit  Space/s velikosti  Esc zpět
 picker-du-running = Počítám velikosti { $done }/{ $total }… (Esc zruší)
+picker-du-partial = Neúplné (~): { $detail }
+picker-du-err = Chyba měření: { $detail }
+picker-du-stale = Zastaralé (~), obnova selhala: { $detail }
 picker-unknown-date = Snapshoty bez data
 
 diff-title = Diff: { $path }
@@ -105,12 +108,12 @@ export-ok = Exportováno { $exported } souborů do { $path } (přeskočeno: { $s
 export-err = Export patche selhal: { $detail }
 
 extdiff-not-found = Nenalezen externí diff nástroj (nastav v F9 nebo $DIFFPROG)
-extdiff-need-file = Pro externí diff (F4) vyber běžný soubor na obou stranách
+extdiff-need-file = Pro externí diff (Shift+F2) vyber běžný soubor na obou stranách
 extdiff-too-large = Soubor přesahuje limit pro externí diff ({ $limit })
 extdiff-failed = Externí diff selhal: { $detail }
 
 cfg-diff-format = Výchozí zobrazení diffu
-cfg-ext-diff = Externí diff příkaz (F4)
+cfg-ext-diff = Externí diff příkaz (Shift+F2)
 
 flat-scanning = Skenuji změny… { $scanned } položek ({ $path }) — Esc zruší
 flat-mode-badge = [PLOCHÝ: { $scope }]
@@ -173,6 +176,7 @@ help-body =
     Enter            Vstup do adresáře nebo diff souboru
     Space            Async rekurzivní souhrn adresáře (změny + velikosti, 4 Hz)
     F2 nebo f        Plochý seznam změn (adresář / celý snapshot / strom)
+    Shift+F2         Externí GUI diff pro vybranou dvojici souborů
     Backspace        O úroveň výš (nadřazený adresář)
     1 / Alt+F1       Výběr zdroje levého panelu (snapshot / ŽIVÝ)
     2 / Alt+F2       Výběr zdroje pravého panelu (snapshot / ŽIVÝ)
@@ -180,7 +184,8 @@ help-body =
     Ctrl+←/→ či [ ]  Posun aktivního panelu po časové ose
     Shift+[ / ]      Skok aktivního panelu po dnech na časové ose
     Ctrl+U           Prohození levého a pravého panelu
-    F3               Zobrazit diff vybraného souboru
+    F3               Časová osa historie vybraného souboru
+    F4 nebo S        Spočítat celkový prostor zabraný snapshoty (Btrfs FS)
     F7 nebo /        Filtrování podle názvu (Esc smaže)
     h                Přepnout skrývání shodných souborů
     n / s / c / t    Řazení: jméno / velikost / změna / datum (opakování obrací)
@@ -198,3 +203,46 @@ err-config-parse = Neplatná syntaxe konfigurace: { $detail }
 status-loading-dir = Načítání adresáře… (Esc zrušit)
 status-exporting-patch = Export patche… (Esc zrušit)
 status-worker-error = Úloha na pozadí byla neočekávaně ukončena.
+
+space-title = Prostor zabraný Btrfs snapshoty (Read-Only)
+space-target-label = Filesystém:
+space-no-target = Žádný aktivní Btrfs filesystém k analýze.
+space-scanning-init = Otevírám bloková zařízení jen pro čtení a zapínám seccomp sandbox…
+space-scanning-tree = Procházím Btrfs strom { $done }/{ $total } (id { $id }, { $kind })…
+space-kind-snap = RO snapshot
+space-kind-live = živý/ostatní
+space-retrying = Opakuji sken ({ $attempt }/{ $max }): { $reason }
+space-retry-default-reason = proběhl Btrfs commit během skenu
+space-sandbox-note = Izolovaný podproces: O_RDONLY|O_DIRECT, bez root práv (nobody), fail-closed seccomp.
+space-summary-meta = Transakce { $gen }  ·  { $snaps } RO snapshotů  ·  { $live } živých/ostatních  ·  { $devs } zařízení
+space-sec-selected = Vybraný snapshot ({ $pos }/{ $total }): { $label }
+space-snap-total = Celková data snapshotu (komprimovaná)
+space-snap-shared-live = Sdíleno se živými / ostatními subvolumy
+space-snap-shared-snaps = Sdíleno pouze s ostatními snapshoty
+space-snap-excl-logical = Soukromá část (uvolní se smazáním, 1 kopie)
+space-snap-excl-physical = Soukromá část (fyzicky vč. RAID)
+space-snap-not-found = Není ve skupině RO snapshotů (chybí v transakci, zapisovatelný, přijatý či jiný FS).
+space-sec-total = Celková velikost (všechny subvolumy)
+space-sec-shared = Sdílená část (snapshoty ∩ živé)
+space-sec-private = Soukromá část snapshotů (režie)
+space-sec-kernel = Přímo reportováno jádrem Btrfs (SPACE_INFO)
+space-sec-kernel-discovery = Reportováno jádrem Btrfs (SPACE_INFO, vzorek z discovery)
+space-kernel-unavailable = Kernelový SPACE_INFO nedostupný (profily se během discovery změnily).
+space-row-total-data = Celková alokovaná data (komprimovaná)
+space-row-live-data = Živé / ostatní subvolumy (komprimovaná)
+space-row-snap-data = Snapshoty celkem (komprimovaná)
+space-row-shared-data = Sdílená data (snapshoty i živé subvolumy)
+space-row-snap-only-data = Data pouze ve snapshotech (komprimovaná)
+space-row-snap-only-meta = Vlastní metadata stromů snapshotů
+space-row-overhead-logical = Režie snapshotů (1 logická kopie)
+space-row-overhead-physical = Režie snapshotů (fyzicky vč. RAID)
+space-row-kernel-devs = Kapacita zařízení evidovaná Btrfs (všechna zařízení)
+space-row-kernel-data-total = Alokované datové chunky (jádro, 1 kopie)
+space-row-kernel-data-used = Využitá data (jádro, 1 kopie)
+space-row-kernel-data-phys = Využitá data (jádro, fyzicky vč. RAID)
+space-row-kernel-meta-used = Využitá metadata + system (jádro, 1 kopie)
+space-row-kernel-meta-phys = Využitá metadata + system (fyzicky vč. RAID)
+space-disclaimer = Nezahrnuje globální stromy (checksum/extent/root) ani dosud nepotvrzené zápisy.
+space-err = Výpočet prostoru snapshotů selhal: { $detail }
+space-hint-running = Esc zrušit
+space-hint-done = [ / ] či ←/→ snapshot  ↑↓ posun  r Přepočítat  Esc / Enter zavřít

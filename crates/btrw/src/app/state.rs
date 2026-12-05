@@ -1,5 +1,6 @@
 use ratatui::layout::Rect;
 use btrw_core::btrfs_du::SnapshotUsage;
+use btrw_core::btrfs_space::SnapshotSpaceReport;
 use btrw_core::compare::{
     DirCompareResult, DirStats, DiffLine, PaneRow, PatchExportSummary, SideBySideRow,
 };
@@ -19,6 +20,31 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuCacheEntry {
+    pub usage: Option<SnapshotUsage>,
+    pub error: Option<String>,
+}
+
+impl DuCacheEntry {
+    /// Returns true if `s` (batch measure) should retry this path.
+    pub fn needs_retry(&self) -> bool {
+        self.error.is_some() || self.usage.as_ref().is_none_or(|u| u.partial)
+    }
+
+    /// Returns true if the displayed usage is partial or stale (last re-measure failed).
+    pub fn is_incomplete_or_stale(&self) -> bool {
+        self.error.is_some() || self.usage.as_ref().is_some_and(|u| u.partial)
+    }
+
+    /// Returns the error or partial-warning detail for the selected row, if any.
+    pub fn detail(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or_else(|| self.usage.as_ref().and_then(|u| u.warning.as_deref()))
+    }
+}
+
 pub enum DuMsg {
     Started(PathBuf),
     Result(PathBuf, Result<SnapshotUsage, String>),
@@ -28,9 +54,11 @@ pub enum DuMsg {
 pub struct DuJob {
     pub cancel: Arc<AtomicBool>,
     pub rx: mpsc::Receiver<DuMsg>,
+    pub handle: Option<std::thread::JoinHandle<()>>,
     pub total: usize,
     pub done: usize,
     pub current: Option<PathBuf>,
+    pub is_batch: bool,
 }
 
 pub struct DirStatsJob {
@@ -70,6 +98,58 @@ pub struct TimeTravelJob {
     /// Context captured when the scan started so stale results after group switch are discarded.
     pub group_idx: Option<usize>,
     pub verified_live_target: Option<PathBuf>,
+}
+
+pub enum SpaceScanMsg {
+    Progress {
+        done: usize,
+        total: usize,
+        tree_id: u64,
+        is_snap: bool,
+    },
+    Retry {
+        attempt: u32,
+        max: u32,
+        reason: String,
+    },
+    Done(Result<SnapshotSpaceReport, String>),
+}
+
+pub struct SpaceScanJob {
+    pub cancel: Arc<AtomicBool>,
+    pub rx: mpsc::Receiver<SpaceScanMsg>,
+    pub handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpaceReportState {
+    pub target_path: PathBuf,
+    /// Expected Btrfs FSID sampled from `target_path` when the scan was launched.
+    pub expected_fsid: Option<[u8; 16]>,
+    pub running: bool,
+    pub progress_done: usize,
+    pub progress_total: usize,
+    pub current_tree: u64,
+    pub current_is_snap: bool,
+    pub retry_attempt: Option<(u32, u32, String)>,
+    pub result: Option<Result<SnapshotSpaceReport, String>>,
+    /// Chronological `(fsid, tree_id, label)` list of snapshots in the active subvolume's timeline.
+    pub timeline_snaps: Vec<([u8; 16], u64, String)>,
+    /// Selected index into `timeline_snaps` (or into `report.snapshots` if `timeline_snaps` is empty).
+    pub selected_snap_idx: usize,
+    pub scroll: usize,
+}
+
+impl SpaceReportState {
+    pub fn snap_list_len(&self) -> usize {
+        if !self.timeline_snaps.is_empty() {
+            self.timeline_snaps.len()
+        } else if let Some(Ok(rep)) = &self.result {
+            rep.snapshots.len()
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -601,5 +681,7 @@ pub enum Mode {
     InfoModal {
         scroll: usize,
     },
+    /// Snapshot space overhead analyzer modal (sandboxed read-only Btrfs scan).
+    SpaceReport(Box<SpaceReportState>),
     Help,
 }
